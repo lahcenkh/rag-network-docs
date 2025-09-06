@@ -1,0 +1,309 @@
+import os
+import uuid
+import json
+import chromadb
+import numpy as np
+from tqdm import tqdm
+from typing import List
+from pathlib import Path
+from typing import List, Dict
+from concurrent.futures import ThreadPoolExecutor
+from unstructured.partition.auto import partition
+from sentence_transformers import SentenceTransformer
+from langchain_text_splitters import (
+    RecursiveCharacterTextSplitter,
+    CharacterTextSplitter
+)
+
+def process_documents_pages(source_dir: str) -> List[Dict]:
+   
+   def process_single_file(file_path):
+       file_pages = []
+       print("|-------------- processing file:", file_path)
+       elements = partition(str(file_path), languages=["en"])
+       
+       product = file_path.parent.name
+       doc_id = str(uuid.uuid4())
+       
+       page_texts = {}
+       for el in elements:
+           page_number = getattr(el.metadata, "page_number", None)
+           page_number = int(page_number) if page_number is not None else 1
+           page_texts.setdefault(page_number, []).append(str(el))
+       
+       for page_number, texts in page_texts.items():
+           combined_text = " ".join(texts).strip()
+           file_pages.append({
+               "text": combined_text,
+               "source": str(file_path),
+               "file_name": file_path.name,
+               "file_type": file_path.suffix,
+               "product": product,
+               "page_number": page_number,
+               "doc_id": doc_id
+           })
+       return file_pages
+   
+   file_paths = [file_path for file_path in Path(source_dir).rglob('*') if file_path.is_file()]
+   
+   pages = []
+   with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
+       results = executor.map(process_single_file, file_paths)
+       for file_pages in results:
+           pages.extend(file_pages)
+   
+   return pages
+
+class ChunkingStrategy:
+    def __init__(self, method: str = 'recursive', encoding_name: str = "cl100k_base", 
+                 chunk_size: int = 300, chunk_overlap: int = 50):
+
+        self.method = method
+        self.encoding_name = encoding_name
+        self.chunk_size = chunk_size
+        self.chunk_overlap = chunk_overlap
+
+    def chunk_document(self, text: str) -> List[str]:
+ 
+        if self.method == 'fixed':
+            splitter = CharacterTextSplitter.from_tiktoken_encoder(
+                encoding_name=self.encoding_name, 
+                chunk_size=self.chunk_size, 
+                chunk_overlap=self.chunk_overlap
+            )
+            return splitter.split_text(text)
+        elif self.method == 'recursive':
+            splitter = RecursiveCharacterTextSplitter.from_tiktoken_encoder(
+                encoding_name=self.encoding_name, 
+                chunk_size=self.chunk_size, 
+                chunk_overlap=self.chunk_overlap
+            )
+            return splitter.split_text(text)
+        else:
+            raise ValueError("Unknown chunking method: choose 'fixed' or 'recursive'.")
+        
+
+def reformat(chroma_results: dict) -> list:
+
+    reformatted = []
+    
+    # Get the lists from the results. They are expected to be lists of lists.
+    metadatas = chroma_results.get("metadatas", [])
+    documents = chroma_results.get("documents", [])
+    distances = chroma_results.get("distances", [])
+    
+    # Loop over each group (each inner list represents one set of matches)
+    chunk_index = 1
+    for meta_group, doc_group, distance_group in zip(metadatas, documents, distances):
+        # Iterate over each item in the inner lists
+        for meta, text, distance in zip(meta_group, doc_group, distance_group):
+            item = {
+                "chunk_index": chunk_index,
+                "chunk_id": meta.get("chunk_id"),
+                "doc_id": meta.get("doc_id"),
+                "page_number": meta.get("page_number"),
+                "source": meta.get("source"),
+                "product": meta.get("product"),
+                "text": text,
+                "distance": distance,
+                "score": 1 - distance
+            }
+            reformatted.append(item)
+            chunk_index += 1
+    
+    return reformatted
+
+def create_text_chunk(docs_pages, chunk_size=300, chunk_overlap=50):
+    chunker = ChunkingStrategy(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+
+    all_chunks = []
+
+    for page in docs_pages:
+        chunks = chunker.chunk_document(page["text"])
+        
+        for chunk in chunks:
+            all_chunks.append({
+                "id": str(uuid.uuid4()),
+                "text": chunk,
+                "metadata": {
+                    "source": page["source"],
+                    "doc_id": page["doc_id"],
+                    "file_name": page["file_name"],
+                    "file_type": page["file_type"],
+                    "product": page["product"],
+                    "page_number": page["page_number"],
+                    "chunk_method": chunker.method
+                }
+            })
+
+    print(f"|----------------- Created {len(all_chunks)} text chunks.")
+
+    return all_chunks
+
+
+def generate_embeddings(chunks, model_name="intfloat/multilingual-e5-large-instruct"):
+
+    # Gather all chunk texts
+    chunk_texts = [chunk["text"] for chunk in chunks]
+
+    print("|----------------- Creating embeddings...")
+
+    # Load embedding model
+    embed_model = SentenceTransformer(model_name)
+
+    # Compute embeddings efficiently (batch)
+    embeddings = embed_model.encode(chunk_texts, convert_to_numpy=True, show_progress_bar=True)
+
+    # Attach embeddings to chunks
+    for i, chunk in enumerate(chunks):
+        chunk["embedding"] = embeddings[i].tolist()
+
+    print(f"|----------------- Embeddings generated for {len(chunks)} chunks.")
+
+    return chunks, embeddings
+
+def store_embeddings(chunks, embeddings, collection_name, db_path, batch_size=5000):
+    
+    # Ensure database path exists
+    os.makedirs(db_path, exist_ok=True)
+    
+    # Initialize ChromaDB client
+    chroma_client = chromadb.PersistentClient(path=db_path)
+    collection = chroma_client.get_or_create_collection(name=collection_name)
+    
+    print(f"|-------------- Storing embeddings into collection: {collection_name}")
+    print(f"|-------------- Total items to store: {len(chunks)}")
+    print(f"|-------------- Batch size: {batch_size}")
+    
+    # Process data in batches
+    total_batches = (len(chunks) + batch_size - 1) // batch_size
+    
+    for i in tqdm(range(0, len(chunks), batch_size), desc="Storing batches"):
+        # Calculate batch end index
+        end_idx = min(i + batch_size, len(chunks))
+        
+        # Extract batch data
+        batch_chunks = chunks[i:end_idx]
+        batch_embeddings = embeddings[i:end_idx]
+        
+        # Prepare batch data for ChromaDB
+        batch_ids = [chunk["id"] for chunk in batch_chunks]
+        batch_metadatas = [chunk["metadata"] for chunk in batch_chunks]
+        batch_documents = [chunk["text"] for chunk in batch_chunks]
+        
+        try:
+            # Add batch to collection
+            collection.add(
+                ids=batch_ids,
+                embeddings=batch_embeddings.tolist(),
+                metadatas=batch_metadatas,
+                documents=batch_documents
+            )
+            
+        except Exception as e:
+            print(f"|-------------- Error storing batch {(i//batch_size) + 1}: {str(e)}")
+            raise e
+    
+    print("|------------- All embeddings successfully stored in ChromaDB.")
+    return collection
+
+def create_prompt(context_results, query):
+    """
+    Optimized prompt creation for small LLMs (1B-3B parameters)
+    Focus on clarity, brevity, and structured instructions
+    """
+    
+    # Handle empty context case
+    if not context_results:
+        system_prompt = """You are a network engineer assistant.
+
+RULE: You have NO documentation. You CANNOT answer technical questions.
+
+RESPONSE: "I don't have the documentation needed to answer this question. Please provide relevant documentation first." """
+
+        user_prompt = f"""Question: {query}
+
+Documentation: None available.
+
+Response:"""
+        
+        return system_prompt, user_prompt
+    
+    # Process context results
+    context_text = ""
+    source_list = []
+    
+    for i, result in enumerate(context_results, 1):
+        # Extract attributes safely
+        source = getattr(result, 'source', result.metadata.get('source', f'Doc{i}'))
+        page = getattr(result, 'page_number', result.metadata.get('page_number', '?'))
+        product = getattr(result, 'product', result.metadata.get('product', 'General'))
+        text = getattr(result, 'text', getattr(result, 'page_content', ''))
+        score = getattr(result, 'score', getattr(result, 'distance', 0))
+        
+        # Clean and limit text length for smaller models
+        clean_text = text.strip()[:500]  # Limit context per source
+        
+        context_text += f"[{i}] {clean_text}\n\n"
+        source_list.append(f"[{i}] {source} p.{page} ({product})")
+    
+    # Simplified system prompt for small models
+    system_prompt = """You are a network engineer assistant.
+
+RULES:
+1. Answer ONLY using the provided documentation
+2. If info is missing, say "Not found in documentation"
+3. Use citations [1], [2], etc.
+4. Keep answers clear and direct
+5. No assumptions or general knowledge
+
+FORMAT:
+- Direct answer with citations
+- End with "Sources:" + list"""
+
+    # Streamlined user prompt
+    user_prompt = f"""DOCUMENTATION:
+{context_text}
+
+SOURCES:
+{chr(10).join(source_list)}
+
+QUESTION: {query}
+
+INSTRUCTIONS:
+- Use ONLY the documentation above
+- Cite sources with [1], [2], etc.
+- If answer not found, say so clearly
+- Be concise and accurate
+
+ANSWER:"""
+
+    return system_prompt, user_prompt
+
+# Store embeddings and chuncks
+def save_embeddings_numpy(chunks, embeddings, base_filepath):
+    # Save embeddings as compressed numpy array
+    np.savez_compressed(f'{base_filepath}_embeddings.npz', embeddings=embeddings)
+    
+    # Save chunks metadata as JSON
+    chunks_data = [{k: v for k, v in chunk.items() if k != 'embedding'} for chunk in chunks]
+    with open(f'{base_filepath}_chunks.json', 'w', encoding='utf-8') as f:
+        json.dump(chunks_data, f, ensure_ascii=False, indent=2)
+    
+    print(f"Embeddings saved to {base_filepath}_embeddings.npz and {base_filepath}_chunks.json")
+
+# Load embeddings and chuncks
+def load_embeddings_numpy(embeding_filepath, chunks):
+    # Load embeddings
+    embeddings_data = np.load(embeding_filepath)
+    embeddings = embeddings_data['embeddings']
+    
+    # Load chunks
+    with open(chunks, 'r', encoding='utf-8') as f:
+        chunks = json.load(f)
+    
+    # Reattach embeddings to chunks
+    for i, chunk in enumerate(chunks):
+        chunk['embedding'] = embeddings[i].tolist()
+    
+    return chunks, embeddings
