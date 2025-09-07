@@ -1,15 +1,21 @@
 import os
+import sys
 import uuid
 import json
 import chromadb
+import requests
 import numpy as np
 from tqdm import tqdm
+from rich import print
 from typing import List
 from pathlib import Path
+from datetime import datetime
 from typing import List, Dict
+from langchain_chroma import Chroma
 from concurrent.futures import ThreadPoolExecutor
 from unstructured.partition.auto import partition
 from sentence_transformers import SentenceTransformer
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import (
     RecursiveCharacterTextSplitter,
     CharacterTextSplitter
@@ -81,7 +87,6 @@ class ChunkingStrategy:
             return splitter.split_text(text)
         else:
             raise ValueError("Unknown chunking method: choose 'fixed' or 'recursive'.")
-        
 
 def reformat(chroma_results: dict) -> list:
 
@@ -140,8 +145,7 @@ def create_text_chunk(docs_pages, chunk_size=300, chunk_overlap=50):
 
     return all_chunks
 
-
-def generate_embeddings(chunks, model_name="intfloat/multilingual-e5-large-instruct"):
+def generate_embeddings(chunks, model_name):
 
     # Gather all chunk texts
     chunk_texts = [chunk["text"] for chunk in chunks]
@@ -210,9 +214,8 @@ def store_embeddings(chunks, embeddings, collection_name, db_path, batch_size=50
 def create_prompt(context_results, query):
     """
     Optimized prompt creation for small LLMs (1B-3B parameters)
-    Focus on clarity, brevity, and structured instructions
+    Prevents sources listing when information is not found
     """
-    
     # Handle empty context case
     if not context_results:
         system_prompt = """You are a network engineer assistant.
@@ -239,46 +242,80 @@ Response:"""
         page = getattr(result, 'page_number', result.metadata.get('page_number', '?'))
         product = getattr(result, 'product', result.metadata.get('product', 'General'))
         text = getattr(result, 'text', getattr(result, 'page_content', ''))
-        score = getattr(result, 'score', getattr(result, 'distance', 0))
         
         # Clean and limit text length for smaller models
-        clean_text = text.strip()[:500]  # Limit context per source
+        clean_text = text.strip()[:500]
         
         context_text += f"[{i}] {clean_text}\n\n"
         source_list.append(f"[{i}] {source} p.{page} ({product})")
     
-    # Simplified system prompt for small models
+    # System prompt with examples to prevent source listing when info not found
     system_prompt = """You are a network engineer assistant.
 
 RULES:
 1. Answer ONLY using the provided documentation
-2. If info is missing, say "Not found in documentation"
-3. Use citations [1], [2], etc.
-4. Keep answers clear and direct
-5. No assumptions or general knowledge
+2. Use citations [1], [2], etc. ONLY when you actually use information
+3. If information not found, say "Not found in documentation" with NO sources
 
-FORMAT:
-- Direct answer with citations
-- End with "Sources:" + list"""
+EXAMPLES:
 
-    # Streamlined user prompt
+When info IS found:
+"The device supports OSPF routing [1] and has 24 ports [2].
+Sources: [1] Manual p.8 [2] Datasheet p.15"
+
+When info is NOT found:
+"Not found in documentation. The provided documentation does not contain information about BGP configuration."
+
+CRITICAL: NEVER list sources if you didn't use the information."""
+
+    # User prompt with clear conditional instructions
     user_prompt = f"""DOCUMENTATION:
 {context_text}
 
-SOURCES:
+AVAILABLE SOURCES:
 {chr(10).join(source_list)}
 
 QUESTION: {query}
 
-INSTRUCTIONS:
-- Use ONLY the documentation above
-- Cite sources with [1], [2], etc.
-- If answer not found, say so clearly
-- Be concise and accurate
+RESPONSE FORMAT:
+- If relevant info found: Answer with citations + "Sources:" section
+- If info NOT found: "Not found in documentation" + brief explanation + NO sources section
 
 ANSWER:"""
 
     return system_prompt, user_prompt
+
+def get_retriever(persist_dir, collection_name, k=5):
+    embedding_function = HuggingFaceEmbeddings(
+        model_name="intfloat/multilingual-e5-large-instruct"
+    )
+
+    vectorstore = Chroma(
+        persist_directory=persist_dir,
+        collection_name=collection_name,
+        embedding_function=embedding_function
+    )
+
+    retriever = vectorstore.as_retriever(search_kwargs={"k": k})
+    return retriever
+
+def save_chat_logs(messages):
+    """Save chat logs in JSON and Markdown formats"""
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    json_file = f"chat_logs/chat_log_{timestamp}.json"
+    md_file = f"chat_logs/chat_log_{timestamp}.md"
+
+    # JSON log
+    with open(json_file, "w", encoding="utf-8") as f:
+        json.dump(messages, f, indent=2, ensure_ascii=False)
+    print(f"[green]JSON chat log saved to {json_file}[/green]")
+
+    # Markdown log
+    with open(md_file, "w", encoding="utf-8") as f:
+        for msg in messages:
+            role = "You" if msg["role"] == "user" else "Assistant" if msg["role"] == "assistant" else "System"
+            f.write(f"**{role}:** {msg['content']}\n\n")
+    print(f"[green]Markdown chat log saved to {md_file}[/green]")
 
 # Store embeddings and chuncks
 def save_embeddings_numpy(chunks, embeddings, base_filepath):
@@ -307,3 +344,32 @@ def load_embeddings_numpy(embeding_filepath, chunks):
         chunk['embedding'] = embeddings[i].tolist()
     
     return chunks, embeddings
+
+def check_ollama(model_name):
+    url = "http://localhost:11434/api/tags"
+    try:
+        response = requests.get(url, timeout=3)
+        response.raise_for_status()
+        data = response.json()
+        
+        models = [m["name"] for m in data.get("models", [])]
+
+        if not models:
+            print("[yellow]⚠️ Ollama is running but no models are installed.[/yellow]")
+        elif model_name not in models:
+            print(f"[yellow]⚠️ the {model_name} is not installed.[/yellow]")
+            print("[bold blue]Installed models:[/bold blue]")
+            for m in models:
+                print(f"  • {m}")
+        else:
+            print("[green]✅ Ollama is running.[/green]")
+            print(f"[green]✅ {model_name} is Installed[/green]")
+
+        return models
+
+    except requests.exceptions.ConnectionError:
+        print("[red]❌ Ollama is not running. Please start Ollama.[/red]")
+        sys.exit(1)
+    except Exception as e:
+        print(f"[red]❌ Error checking Ollama API: {e}[/red]")
+        sys.exit(1)

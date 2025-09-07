@@ -1,41 +1,51 @@
+import os
 from rich import print
-from langchain_chroma import Chroma
-from langchain_huggingface import HuggingFaceEmbeddings
 from ollama import chat
-from tools import create_prompt
+from dotenv import load_dotenv
+from rich.prompt import Prompt
+from tools import create_prompt, get_retriever, save_chat_logs, check_ollama
 
-persist_dir = "./chroma_db"
+load_dotenv()
 
-# # Use the same embedding function as when you indexed
-embedding_function = HuggingFaceEmbeddings(model_name="intfloat/multilingual-e5-large-instruct")
+CHROMA_DB_PATH = os.getenv("CHROMA_DB_PATH")
+COLLECTION_NAME = os.getenv("COLLECTION_NAME")
+MODEL_NAME = os.getenv("MODEL_NAME")
+TOP_K = int(os.getenv("TOP_K"))
 
-# Load the collection as a LangChain Chroma vectorstore
-vectorstore = Chroma(
-    persist_directory=persist_dir,
-    collection_name="network_docs",  # your collection name
-    embedding_function=embedding_function
-)
-retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
+check_ollama(MODEL_NAME)
 
+retriever = get_retriever(CHROMA_DB_PATH, collection_name=COLLECTION_NAME, k=TOP_K)
 
-# Use your local model
-model_name = "llama3.2:3b"
+messages = []
 
-# Define your text query
-query = "can explain (PCS fault) error in interface display output"
+while True:
+    query = Prompt.ask("[bold blue]<- You ->[/bold blue]")
+    if query.lower() in ["/exit", "/quit", "/q"]:
+        print("\n[red]Exiting...[/red]\n")
+        save_chat_logs(messages)
+        break
+    
+    if not query:
+        print("[yellow]Empty query. Please type something.[/yellow]")
+        continue
 
-# 1️⃣ Retrieve top-k chunks
-context_results = retriever.invoke(query)
+    # Retrieve context
+    context_results = retriever.invoke(query)
+    system_prompt, user_prompt = create_prompt(context_results, query)
 
-system_prompt, user_prompt = create_prompt(context_results, query)
+    # replace previous system prompt if it exists
+    if messages and messages[0]["role"] == "system":
+        messages[0]["content"] = system_prompt
+    else:
+        messages.insert(0, {"role": "system", "content": system_prompt})
 
-response = chat(
-            model=model_name,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            options={
+    # Add user query
+    messages.append({"role": "user", "content": user_prompt})
+
+    response = chat(
+        model=MODEL_NAME,
+        messages=messages,
+        options={
             "temperature": 0.08,
             "top_p": 0.9,
             "repeat_penalty": 1.12,
@@ -44,9 +54,10 @@ response = chat(
             "frequency_penalty": 0.1,
             "presence_penalty": 0.05,
         }
-        )
+    )
 
-answer = response['message']['content']
+    answer = response["message"]["content"]
+    print(f"[green]<- Assistant ->:[/green]\n\n {answer} \n\n[green]<- end ->[/green]\n")
 
-print(answer)
-
+    # Save assistant reply to history
+    messages.append({"role": "assistant", "content": answer})
